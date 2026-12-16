@@ -1,0 +1,193 @@
+private fun startCamera(targetZoomAfterBind: Float? = null) {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+
+            val resStrategy = when (resolutionMode) {
+                1 -> ResolutionStrategy(Size(1500, 2000), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                2 -> ResolutionStrategy(Size(900, 1200), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                else -> ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY
+            }
+            val resSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(resStrategy)
+                .build()
+
+            val preview = Preview.Builder()
+                .setResolutionSelector(resSelector)
+                .build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+
+            imageCapture = ImageCapture.Builder()
+                .setResolutionSelector(resSelector)
+                .setFlashMode(flashMode)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .build()
+
+            try {
+                cameraProvider.unbindAll()
+                val boundCamera = cameraProvider.bindToLifecycle(
+                    this, activeSelector, preview, imageCapture
+                )
+                camera = boundCamera
+
+                if (targetZoomAfterBind != null) {
+                    boundCamera.cameraControl.setZoomRatio(targetZoomAfterBind)
+                }
+
+                boundCamera.cameraInfo.zoomState.observe(this) { state ->
+                    if (!isZoomButtonsBuilt && activeSelector == CameraSelector.DEFAULT_BACK_CAMERA) {
+                        buildDynamicZoomButtons(cameraProvider, boundCamera.cameraInfo, state)
+                        isZoomButtonsBuilt = true
+                    }
+                    updateZoomIndicator(state)
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "카메라 시작 실패: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun buildDynamicZoomButtons(
+        cameraProvider: ProcessCameraProvider,
+        mainInfo: CameraInfo,
+        state: ZoomState
+    ) {
+        val minZoom = state.minZoomRatio
+        val maxZoom = state.maxZoomRatio
+        val options = mutableListOf<ZoomOption>()
+
+        // 1. 물리적 멀티카메라 렌즈(초광각, 망원 등) 실제 배율 수집
+        val physicalRatios = mutableListOf<Float>()
+        runCatching {
+            mainInfo.physicalCameraInfos.forEach { pInfo ->
+                val r = runCatching { pInfo.intrinsicZoomRatio }.getOrNull() ?: return@forEach
+                if (r > 0f && r in minZoom..maxZoom) {
+                    physicalRatios.add(r)
+                }
+            }
+        }
+
+        // 2. 초광각(1x 미만) 처리: 논리 카메라 minZoom 또는 분리된 초광각 카메라 탐색
+        val wideFromPhysical = physicalRatios.filter { it < 0.92f }.minOrNull()
+        if (wideFromPhysical != null) {
+            options.add(ZoomOption(formatZoomLabel(wideFromPhysical), wideFromPhysical))
+        } else if (minZoom < 0.92f) {
+            options.add(ZoomOption(formatZoomLabel(minZoom), minZoom))
+        } else {
+            // 구형 기기: 별도 후면 카메라로 초광각이 분리된 경우 탐색
+            val separateWide = cameraProvider.availableCameraInfos.firstOrNull { info ->
+                info.lensFacing == CameraSelector.LENS_FACING_BACK &&
+                    (runCatching { info.intrinsicZoomRatio }.getOrNull() ?: 1f) < 0.92f
+            }
+            if (separateWide != null) {
+                val r = runCatching { separateWide.intrinsicZoomRatio }.getOrDefault(0.6f)
+                options.add(ZoomOption(formatZoomLabel(r), 1.0f, separateWide.cameraSelector))
+            }
+        }
+
+        // 3. 기본 1x 렌즈
+        options.add(ZoomOption("1x", 1.0f))
+
+        // 4. 2x (센서 크롭 또는 망원)
+        val hasNear2x = physicalRatios.any { abs(it - 2.0f) < 0.35f }
+        if (maxZoom >= 2.0f && !hasNear2x) {
+            options.add(ZoomOption("2x", 2.0f))
+        }
+
+        // 5. 물리 망원 렌즈(예: 3x, 5x, 10x 등) 추가
+        physicalRatios
+            .filter { it >= 1.5f }
+            .sorted()
+            .forEach { r ->
+                if (options.none { abs(it.targetZoom - r) < 0.35f }) {
+                    options.add(ZoomOption(formatZoomLabel(r), r))
+                }
+            }
+
+        // 6. 물리 망원 정보가 없어도 디지털 고배율을 지원하는 기기용 프리셋 추가
+        if (maxZoom >= 4.0f && options.none { it.targetZoom >= 3.5f }) {
+            val stop = minOf(5.0f, floor(maxZoom))
+            options.add(ZoomOption(formatZoomLabel(stop), stop))
+        }
+        if (maxZoom >= 10.0f && options.none { it.targetZoom >= 8.0f }) {
+            options.add(ZoomOption("10x", 10.0f))
+        }
+
+        zoomOptions = options.sortedBy { if (it.customSelector != null) 0.5f else it.targetZoom }
+
+        // UI에 버튼 동적 생성
+        zoomButtonsContainer.removeAllViews()
+        zoomButtonViews.clear()
+        val density = resources.displayMetrics.density
+
+        zoomOptions.forEach { option ->
+            val btn = Button(this).apply {
+                text = option.label
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                setPadding(0, 0, 0, 0)
+                backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2C2C2C"))
+                layoutParams = LinearLayout.LayoutParams(
+                    (54 * density).toInt(),
+                    (36 * density).toInt()
+                ).apply {
+                    marginStart = (4 * density).toInt()
+                    marginEnd = (4 * density).toInt()
+                }
+                setOnClickListener { onZoomOptionClicked(option) }
+            }
+            zoomButtonsContainer.addView(btn)
+            zoomButtonViews.add(btn)
+        }
+    }
+
+    private fun onZoomOptionClicked(option: ZoomOption) {
+        val desiredSelector = option.customSelector ?: CameraSelector.DEFAULT_BACK_CAMERA
+        if (desiredSelector != activeSelector) {
+            activeSelector = desiredSelector
+            startCamera(option.targetZoom)
+        } else {
+            val state = camera?.cameraInfo?.zoomState?.value ?: return
+            val clamped = option.targetZoom.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+            camera?.cameraControl?.setZoomRatio(clamped)
+        }
+    }
+
+    private fun updateZoomIndicator(state: ZoomState) {
+        val currentText = if (activeSelector != CameraSelector.DEFAULT_BACK_CAMERA) {
+            val customLabel = zoomOptions.firstOrNull { it.customSelector == activeSelector }?.label ?: "광각"
+            "현재: $customLabel"
+        } else {
+            String.format(Locale.getDefault(), "현재 %.1fx (%.1fx~%.0fx)", state.zoomRatio, state.minZoomRatio, state.maxZoomRatio)
+        }
+        tvZoomStatus.text = currentText
+
+        // 현재 배율과 가장 가까운 버튼 강조(초록색)
+        var bestIdx = 0
+        if (activeSelector == CameraSelector.DEFAULT_BACK_CAMERA && zoomOptions.isNotEmpty()) {
+            var minDiff = Float.MAX_VALUE
+            zoomOptions.forEachIndexed { idx, opt ->
+                if (opt.customSelector == null) {
+                    val diff = abs(opt.targetZoom - state.zoomRatio)
+                    if (diff < minDiff) {
+                        minDiff = diff
+                        bestIdx = idx
+                    }
+                }
+            }
+        } else {
+            bestIdx = zoomOptions.indexOfFirst { it.customSelector == activeSelector }.coerceAtLeast(0)
+        }
+
+        zoomButtonViews.forEachIndexed { idx, btn ->
+            val color = if (idx == bestIdx) "#2E7D32" else "#2C2C2C"
+            btn.backgroundTintList = ColorStateList.valueOf(Color.parseColor(color))
+        }
+    }
+
+    private fun formatZoomLabel(ratio: Float): String {
+        val r = round(ratio * 10f) / 10f
+        return if (r % 1f == 0f) "${r.toInt()}x" else "${r}x"
+    }
